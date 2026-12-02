@@ -2,8 +2,88 @@ import Cocoa
 import Fcitx
 import FcitxConfigUI
 import InputMethodKit
+import Logging
 import SwiftFrontend
 import SwiftNotify
+
+/// Defers `IMKServer` creation until LaunchServices reports `isFinishedLaunching == true`.
+///
+/// When initialized, `IMKServer` (`_IMKServerModern` / `_IMKServerLegacy`) schedules a one-shot
+/// 10 ms timer (`performDelayedEndpointCheckin:`) that checks
+/// `NSRunningApplication.current.isFinishedLaunching`. If that returns `false` (e.g. under
+/// login/boot contention on `launchservicesd`), `IMKServer` discards the timer and registers an
+/// observer for `NSApplicationDidFinishLaunchingNotification`. When that happens after
+/// `NSApplicationDidFinishLaunchingNotification` has already been posted, the observer never fires
+/// and the process stays alive without registering its XPC endpoint with `imklaunchagent`.
+@MainActor
+private final class IMKServerLauncher {
+  private var observedRunningApp: NSRunningApplication?
+  private var observation: NSKeyValueObservation?
+  private var timer: Timer?
+
+  func startWhenReady() {
+    guard AppDelegate.server == nil else {
+      return
+    }
+    let currentApp = NSRunningApplication.current
+    if currentApp.isFinishedLaunching {
+      startNow()
+      return
+    }
+
+    FCITX_WARN(
+      "NSRunningApplication.current.isFinishedLaunching is false; deferring IMKServer initialization"
+    )
+    // Retain the wrapper returned by `NSRunningApplication.current` because each call returns a
+    // fresh instance and `NSKeyValueObservation` does not retain its observed object.
+    observedRunningApp = currentApp
+    observation = currentApp.observe(\.isFinishedLaunching, options: [.initial, .new]) {
+      [weak self] app, _ in
+      guard app.isFinishedLaunching else {
+        return
+      }
+      Task { @MainActor [weak self] in
+        self?.startNow(wasDeferred: true)
+      }
+    }
+
+    // Fallback in case a LaunchServices KVO notification is missed under heavy login load.
+    let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
+      Task { @MainActor [weak self] in
+        guard let self, AppDelegate.server == nil else {
+          return
+        }
+        if NSRunningApplication.current.isFinishedLaunching {
+          self.startNow(wasDeferred: true)
+        }
+      }
+    }
+    RunLoop.main.add(timer, forMode: .common)
+    self.timer = timer
+  }
+
+  func stop() {
+    observation?.invalidate()
+    observation = nil
+    observedRunningApp = nil
+    timer?.invalidate()
+    timer = nil
+  }
+
+  private func startNow(wasDeferred: Bool = false) {
+    guard AppDelegate.server == nil else {
+      return
+    }
+    stop()
+    if wasDeferred {
+      FCITX_INFO(
+        "NSRunningApplication.current.isFinishedLaunching became true; starting IMKServer")
+    }
+    AppDelegate.server = IMKServer(
+      name: Bundle.main.infoDictionary?["InputMethodConnectionName"] as? String,
+      bundleIdentifier: Bundle.main.bundleIdentifier)
+  }
+}
 
 private struct ToggleShortcut: Decodable {
   let key: FcitxKey?
@@ -47,6 +127,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
   private static let inputSourceChangedNotification = Notification.Name(
     rawValue: kTISNotifySelectedKeyboardInputSourceChanged as String)
   private var positionObserver: NSObjectProtocol?
+  @MainActor private var serverLauncher: IMKServerLauncher?
 
   private var sigtermSource: DispatchSourceSignal!
 
@@ -161,19 +242,21 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
       self.refreshStatusItemVisibility()
     }
 
-    AppDelegate.server = IMKServer(
-      name: Bundle.main.infoDictionary?["InputMethodConnectionName"] as? String,
-      bundleIdentifier: Bundle.main.bundleIdentifier)
-
     // Initialize notifications.
     AppDelegate.notificationDelegate = NotificationDelegate()
     AppDelegate.notificationDelegate.requestAuthorization()
 
     let locale = getLocale()
     start_fcitx_thread(locale)
+
+    let launcher = IMKServerLauncher()
+    serverLauncher = launcher
+    launcher.startWhenReady()
   }
 
   func applicationWillTerminate(_ notification: Notification) {
+    serverLauncher?.stop()
+    serverLauncher = nil
     DistributedNotificationCenter.default().removeObserver(self)
     if let observer = positionObserver {
       NotificationCenter.default.removeObserver(observer)
