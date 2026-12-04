@@ -45,6 +45,7 @@ let officialPlugins = [
   Plugin(id: "lua", category: Other, native: true, github: "fcitx/fcitx5-lua"),
   Plugin(id: "quick", category: Chinese, native: false, github: tableExtra, dependencies: [chineseAddons]),
   Plugin(id: "m17n", category: Generic, native: true, github: "fcitx/fcitx5-m17n"),
+  Plugin(id: "mcbopomofo", category: Chinese, native: true, github: "openvanilla/fcitx5-mcbopomofo", dependencies: [chineseAddons]),
   Plugin(id: "mozc", category: Japanese, native: true, github: "fcitx/mozc"),
   Plugin(id: "rime", category: Generic, native: true, github: "fcitx/fcitx5-rime"),
   Plugin(id: "sayura", category: Sinhala, native: true, github: "fcitx/fcitx5-sayura"),
