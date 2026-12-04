@@ -41,11 +41,15 @@ struct ExternalView: OptionViewProtocol {
         Image(systemName: "folder")
       }
     case "UserDataDir":
-      Button {
-        mkdirP(rimeLocalDir.localPath())
-        NSWorkspace.shared.open(rimeLocalDir)
-      } label: {
-        Image(systemName: "folder")
+      // Rime and McBopomofo provide the directory as a quoted xdg-open argument.
+      if let match = external?.wholeMatch(of: #/xdg-open "(/(?:[^"]|""")*)"/#) {
+        let path = match.1.replacingOccurrences(of: "\"\"\"", with: "\"")
+        Button {
+          mkdirP(path)
+          NSWorkspace.shared.open(URL(fileURLWithPath: path, isDirectory: true))
+        } label: {
+          Image(systemName: "folder")
+        }
       }
     case "PluginDir":
       Button {
