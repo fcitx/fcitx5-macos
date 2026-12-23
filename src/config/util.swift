@@ -197,31 +197,32 @@ func writeUTF8(_ file: URL, _ s: String) -> Bool {
 }
 
 public func decodeJSON<T: Decodable>(_ s: String, _ defaultValue: T) -> T {
-  guard let data = s.data(using: .utf8),
-    let decoded = try? JSONDecoder().decode(T.self, from: data)
-  else {
+  do {
+    return try JSONDecoder().decode(T.self, from: Data(s.utf8))
+  } catch {
+    FCITX_ERROR("Failed to decode \(T.self): \(error)")
     return defaultValue
   }
-  return decoded
 }
 
 func encodeJSON<T: Encodable>(_ value: T) -> String? {
-  guard let data = try? JSONEncoder().encode(value),
-    let s = String(data: data, encoding: .utf8)
-  else {
+  do {
+    let data = try JSONEncoder().encode(value)
+    return String(decoding: data, as: UTF8.self)
+  } catch {
+    FCITX_ERROR("Failed to encode \(T.self): \(error)")
     return nil
   }
-  return s
 }
 
-func readJSON(_ file: URL) -> Any? {
-  guard let content = readUTF8(file),
-    let data = content.data(using: .utf8),
-    let deserialized = try? JSONSerialization.jsonObject(with: data, options: [])
-  else {
+func readJSON<T: Decodable>(_ file: URL, as type: T.Type) -> T? {
+  do {
+    let data = try Data(contentsOf: file)
+    return try JSONDecoder().decode(type, from: data)
+  } catch {
+    FCITX_ERROR("Failed to read JSON \(file.localPath()): \(error)")
     return nil
   }
-  return deserialized
 }
 
 func openInEditor(url: URL) {
