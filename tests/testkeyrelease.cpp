@@ -2,10 +2,11 @@
 #include <memory>
 #include <fcitx-utils/log.h>
 #include <fcitx-utils/testing.h>
-#include <nlohmann/json.hpp>
 #include "../macosfrontend/macosfrontend.h"
+#include "../src/json.h"
 
 using namespace fcitx;
+using fcitx5macos::Json;
 
 enum class BeforeRelease { None, FocusOut, SwitchFocus, Destroy, ReuseAddress };
 
@@ -52,7 +53,7 @@ void test_key_release(BeforeRelease beforeRelease) {
     };
     auto *ic = makeContext();
     const auto uuid = ic->uuid();
-    const auto response = nlohmann::json::parse(
+    const auto response = Json::parse(
         frontend.keyEvent(uuid, Key(FcitxKey_a), false, false, "", 0, 0));
     FCITX_ASSERT(response["accepted"].get<bool>());
 

@@ -6,7 +6,10 @@
 
 #include <fcitx-utils/macros.h>
 #include <fcitx-utils/stringutils.h>
-#include <nlohmann/json.hpp>
+
+#include "json.h"
+
+using fcitx5macos::Json;
 
 std::string quickphrase_parse_line(const char *line) noexcept {
     try {
@@ -30,8 +33,8 @@ std::string quickphrase_parse_line(const char *line) noexcept {
             return "null";
         }
 
-        return nlohmann::json({{"keyword", std::string(text.substr(0, pos))},
-                               {"phrase", std::move(*phrase)}})
+        return Json{{"keyword", std::string(text.substr(0, pos))},
+                    {"phrase", std::move(*phrase)}}
             .dump();
     } catch (...) {
         return "null";

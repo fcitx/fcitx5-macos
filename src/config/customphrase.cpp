@@ -1,75 +1,91 @@
 #include <dlfcn.h>
-#include <nlohmann/json.hpp>
+
+#include <cstdlib>
+#include <memory>
+#include <string>
+#include <vector>
+
 #include "customphrase-public.h"
+#include "json.h"
 
-typedef void *(*CustomPhraseCreate)();
-typedef void (*CustomPhraseDestroy)(void *);
-typedef void (*CustomPhraseLoad)(void *, const char *);
-typedef void (*CustomPhraseSave)(void *, const char *);
-typedef void (*CustomPhraseAdd)(void *, const char *, const char *, int);
-typedef void (*CustomPhraseForeach)(
-    void *, void (*)(const char *, const char *, int, void *), void *);
+using fcitx5macos::CustomPhrase;
+using fcitx5macos::Json;
+using fcitx5macos::parseJson;
 
-static void customphrase_foreach_callback(const char *key, const char *value,
-                                          int order, void *userData) {
-    auto *arr = static_cast<nlohmann::json *>(userData);
-    arr->push_back(nlohmann::json::object({{"keyword", key},
-                                           {"phrase", value},
-                                           {"order", std::abs(order)},
-                                           {"enabled", order > 0}}));
+using CustomPhraseCreate = void *(*)();
+using CustomPhraseDestroy = void (*)(void *);
+using CustomPhraseLoad = void (*)(void *, const char *);
+using CustomPhraseSave = void (*)(void *, const char *);
+using CustomPhraseAdd = void (*)(void *, const char *, const char *, int);
+using CustomPhraseForeachCallback = void (*)(const char *, const char *, int,
+                                             void *);
+using CustomPhraseForeach = void (*)(void *, CustomPhraseForeachCallback,
+                                     void *);
+
+namespace {
+
+template <typename Function>
+Function resolve(const char *name) noexcept {
+    return reinterpret_cast<Function>(dlsym(RTLD_DEFAULT, name));
 }
 
+void collectPhrase(const char *keyword, const char *phrase, int order,
+                   void *userData) {
+    auto *phrases = static_cast<std::vector<CustomPhrase> *>(userData);
+    phrases->push_back(CustomPhrase{.keyword = keyword,
+                                    .phrase = phrase,
+                                    .order = std::abs(order),
+                                    .enabled = order > 0});
+}
+
+} // namespace
+
 std::string customphrase_get(const char *path) noexcept {
-    auto j = nlohmann::json::array();
+    try {
+        auto create = resolve<CustomPhraseCreate>("customphrase_create");
+        auto load = resolve<CustomPhraseLoad>("customphrase_load");
+        auto forEach = resolve<CustomPhraseForeach>("customphrase_foreach");
+        auto destroy = resolve<CustomPhraseDestroy>("customphrase_destroy");
 
-    auto create = reinterpret_cast<CustomPhraseCreate>(
-        dlsym(RTLD_DEFAULT, "customphrase_create"));
-    auto load = reinterpret_cast<CustomPhraseLoad>(
-        dlsym(RTLD_DEFAULT, "customphrase_load"));
-    auto foreach = reinterpret_cast<CustomPhraseForeach>(
-        dlsym(RTLD_DEFAULT, "customphrase_foreach"));
-    auto destroy = reinterpret_cast<CustomPhraseDestroy>(
-        dlsym(RTLD_DEFAULT, "customphrase_destroy"));
-
-    if (create != nullptr && load != nullptr && foreach != nullptr &&
-        destroy != nullptr) {
-        void *dict = create();
-        load(dict, path);
-        foreach(dict, customphrase_foreach_callback, &j);
-        destroy(dict);
+        std::vector<CustomPhrase> phrases;
+        if (create && load && forEach && destroy) {
+            auto dictionary =
+                std::unique_ptr<void, CustomPhraseDestroy>(create(), destroy);
+            load(dictionary.get(), path);
+            forEach(dictionary.get(), collectPhrase, &phrases);
+        }
+        return Json(phrases).dump();
+    } catch (...) {
+        return "[]";
     }
-
-    return j.dump();
 }
 
 bool customphrase_set(const char *path, const char *json) noexcept {
-    auto create = reinterpret_cast<CustomPhraseCreate>(
-        dlsym(RTLD_DEFAULT, "customphrase_create"));
-    auto add = reinterpret_cast<CustomPhraseAdd>(
-        dlsym(RTLD_DEFAULT, "customphrase_add"));
-    auto save = reinterpret_cast<CustomPhraseSave>(
-        dlsym(RTLD_DEFAULT, "customphrase_save"));
-    auto destroy = reinterpret_cast<CustomPhraseDestroy>(
-        dlsym(RTLD_DEFAULT, "customphrase_destroy"));
+    try {
+        auto create = resolve<CustomPhraseCreate>("customphrase_create");
+        auto add = resolve<CustomPhraseAdd>("customphrase_add");
+        auto save = resolve<CustomPhraseSave>("customphrase_save");
+        auto destroy = resolve<CustomPhraseDestroy>("customphrase_destroy");
+        if (!create || !add || !save || !destroy) {
+            return false;
+        }
 
-    if (create == nullptr || add == nullptr || save == nullptr ||
-        destroy == nullptr) {
+        auto document = parseJson(json ? json : "");
+        if (!document || !document->is_array()) {
+            return false;
+        }
+        auto phrases = document->get<std::vector<CustomPhrase>>();
+
+        auto dictionary =
+            std::unique_ptr<void, CustomPhraseDestroy>(create(), destroy);
+        for (const auto &phrase : phrases) {
+            auto order = phrase.enabled ? phrase.order : -phrase.order;
+            add(dictionary.get(), phrase.keyword.c_str(), phrase.phrase.c_str(),
+                order);
+        }
+        save(dictionary.get(), path);
+        return true;
+    } catch (...) {
         return false;
     }
-
-    auto j = nlohmann::json::parse(json);
-    void *dict = create();
-
-    for (const auto &item : j) {
-        auto order = item["order"].get<int>();
-        if (!item["enabled"].get<bool>()) {
-            order = -order;
-        }
-        add(dict, item["keyword"].get<std::string>().c_str(),
-            item["phrase"].get<std::string>().c_str(), order);
-    }
-
-    save(dict, path);
-    destroy(dict);
-    return true;
 }
