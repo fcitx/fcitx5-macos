@@ -1,4 +1,9 @@
+#include <algorithm>
+#include <optional>
 #include <string>
+#include <utility>
+#include <format>
+
 #include <fcitx-config/configuration.h>
 #include <fcitx-config/rawconfig.h>
 #include <fcitx-utils/stringutils.h>
@@ -7,217 +12,81 @@
 #include <fcitx/inputmethodmanager.h>
 
 #include "fcitx.h"
+#include "config-public.h"
 #include "config.h"
+#include "json.h"
 
-using namespace std::literals::string_literals;
+using fcitx5macos::Json;
+using fcitx5macos::parseJson;
 
-static std::string getConfig(const std::string &uri);
-static nlohmann::json &jsonLocate(nlohmann::json &j, const std::string &group,
-                                  const std::string &option);
-static nlohmann::json configValueToJson(const fcitx::RawConfig &config);
-static nlohmann::json configSpecToJson(const fcitx::RawConfig &config);
-static nlohmann::json configSpecToJson(const fcitx::Configuration &config);
-static void mergeSpecAndValue(nlohmann::json &specJson,
-                              const nlohmann::json &valueJson);
-static fcitx::RawConfig jsonToRawConfig(const nlohmann::json &);
-static std::tuple<std::string, std::string>
-parseAddonUri(const std::string &uri);
+namespace {
 
-std::string getConfig(const char *uri) { return getConfig(std::string(uri)); }
+constexpr char globalConfigPath[] = "fcitx://config/global";
+constexpr char addonConfigPrefix[] = "fcitx://config/addon/";
+constexpr char imConfigPrefix[] = "fcitx://config/inputmethod/";
 
-std::string getConfig(const std::string &uri) {
-    FCITX_DEBUG() << "getConfig " << uri;
-    return with_fcitx([&](Fcitx &fcitx) -> nlohmann::json {
-               if (uri == globalConfigPath) {
-                   auto &config = fcitx.instance()->globalConfig().config();
-                   return configToJson(config);
-               } else if (uri.starts_with(addonConfigPrefix)) {
-                   auto [addonName, subPath] = parseAddonUri(uri);
-                   auto *addonInfo = fcitx.addonMgr().addonInfo(addonName);
-                   if (!addonInfo) {
-                       return {{"ERROR",
-                                "Addon \""s + addonName + "\" does not exist"}};
-                   } else if (!addonInfo->isConfigurable()) {
-                       return {{"ERROR", "Addon \""s + addonName +
-                                             "\" is not configurable"}};
-                   }
-                   auto *addon = fcitx.addonMgr().addon(addonName, true);
-                   if (!addon) {
-                       return {{"ERROR", "Failed to get config for addon \""s +
-                                             addonName + "\""}};
-                   }
-                   auto *config = subPath.empty()
-                                      ? addon->getConfig()
-                                      : addon->getSubConfig(subPath);
-                   if (!config) {
-                       return {{"ERROR", "Failed to get config for addon \""s +
-                                             addonName + "\""}};
-                   }
-                   return configToJson(*config);
-               } else if (uri.starts_with(imConfigPrefix)) {
-                   auto imName = uri.substr(sizeof(imConfigPrefix) - 1);
-                   auto *entry =
-                       fcitx.instance()->inputMethodManager().entry(imName);
-                   if (!entry) {
-                       return {{"ERROR", "Input method \""s + imName +
-                                             "\" doesn't exist"}};
-                   }
-                   if (!entry->isConfigurable()) {
-                       return {{"ERROR", "Input method \""s + imName +
-                                             "\" is not configurable"}};
-                   }
-                   auto *engine = fcitx.instance()->inputMethodEngine(imName);
-                   if (!engine) {
-                       return {{"ERROR",
-                                "Failed to get engine for input method \""s +
-                                    imName + "\""}};
-                   }
-                   auto *config = engine->getConfigForInputMethod(*entry);
-                   if (!config) {
-                       return {{"ERROR",
-                                "Failed to get config for input method \""s +
-                                    imName + "\""}};
-                   }
-                   return configToJson(*config);
-               } else {
-                   return {{"ERROR", "Bad config URI \""s + uri + "\""}};
-               }
-           })
-        .dump();
+Json configError(std::string message) {
+    return Json{{"ERROR", std::move(message)}};
 }
 
-bool setConfig(const char *uri_, const char *json_) {
-    FCITX_DEBUG() << "setConfig " << uri_ << " to " << json_;
-    auto config = jsonToRawConfig(nlohmann::json::parse(json_));
-    auto uri = std::string(uri_);
-    if (uri == globalConfigPath) {
-        return with_fcitx([&](Fcitx &fcitx) {
-            auto &gc = fcitx.instance()->globalConfig();
-            gc.load(config, true);
-            if (gc.safeSave()) {
-                fcitx.instance()->reloadConfig();
-                return true;
-            } else {
-                return false;
-            }
-        });
-    } else if (uri.starts_with(addonConfigPrefix)) {
-        return with_fcitx([&](Fcitx &fcitx) {
-            auto [addonName, subPath] = parseAddonUri(uri);
-            auto *addon =
-                fcitx.instance()->addonManager().addon(addonName, true);
-            if (addon) {
-                FCITX_DEBUG() << "Saving addon config to: " << uri;
-                if (subPath.empty()) {
-                    addon->setConfig(config);
-                } else {
-                    addon->setSubConfig(subPath, config);
-                }
-                return true;
-            } else {
-                FCITX_ERROR() << "Failed to get addon";
-                return false;
-            }
-        });
-    } else if (uri.starts_with(imConfigPrefix)) {
-        return with_fcitx([&](Fcitx &fcitx) {
-            auto im = uri.substr(sizeof(imConfigPrefix) - 1);
-            const auto *entry =
-                fcitx.instance()->inputMethodManager().entry(im);
-            auto *engine = fcitx.instance()->inputMethodEngine(im);
-            if (entry && engine) {
-                FCITX_DEBUG() << "Saving input method config to: " << uri;
-                engine->setConfigForInputMethod(*entry, config);
-                return true;
-            } else {
-                FCITX_ERROR() << "Failed to get input method";
-                return false;
-            }
-        });
-    } else {
-        return false;
-    }
-}
-
-void jsonFillRawConfigValues(const nlohmann::json &j,
-                             fcitx::RawConfig &config) {
-    if (j.is_string()) {
-        config = j.get<std::string>();
-        return;
-    }
-    if (j.is_object()) {
-        for (const auto [key, subJson] : j.items()) {
-            auto subConfig = config.get(key, true);
-            jsonFillRawConfigValues(subJson, *subConfig);
-        }
-        return;
-    }
-    FCITX_FATAL() << "Unknown value json: " << j.dump();
-}
-
-fcitx::RawConfig jsonToRawConfig(const nlohmann::json &j) {
-    fcitx::RawConfig config;
-    jsonFillRawConfigValues(j, config);
-    return config;
-}
-
-nlohmann::json &jsonLocate(nlohmann::json &j, const std::string &groupPath,
-                           const std::string &option) {
+/// Find or create the spec object for an option.
+///
+/// Group paths from fcitx use '$' as separator and end with the config type,
+/// e.g. "Behavior$BehaviorConfig". Parent components usually already exist as
+/// options of the parent config, so they are reused and only missing ones are
+/// created.
+Json &jsonLocate(Json &root, const std::string &groupPath,
+                 const std::string &option) {
     auto paths = fcitx::stringutils::split(groupPath, "$");
-    paths.pop_back(); // remove type
+    paths.pop_back(); // Remove the config type.
     paths.push_back(option);
-    nlohmann::json *cur = &j;
-    for (const auto &part : paths) {
-        auto &children =
-            *cur->emplace("Children", nlohmann::json::array()).first;
-        bool exist = false;
-        for (auto &child : children) {
-            if (child["Option"] == part) {
-                exist = true;
-                cur = &child;
-                break;
-            }
+
+    Json *current = &root;
+    for (const auto &name : paths) {
+        Json &children = (*current)["Children"];
+        if (children.is_null()) {
+            children = Json::array();
         }
-        if (!exist) {
-            cur = &children.emplace_back(nlohmann::json::object());
+        auto child = std::find_if(
+            children.begin(), children.end(), [&name](const Json &candidate) {
+                auto it = candidate.find("Option");
+                return it != candidate.end() && *it == name;
+            });
+        if (child == children.end()) {
+            current = &children.emplace_back(Json{{"Option", name}});
+        } else {
+            current = &*child;
         }
     }
-    return *cur;
+    return *current;
 }
 
-nlohmann::json configValueToJson(const fcitx::RawConfig &config) {
+Json configValueToJson(const fcitx::RawConfig &config) {
     if (!config.hasSubItems()) {
-        return nlohmann::json(config.value());
+        return Json(config.value());
     }
-    nlohmann::json j;
-    for (auto &subItem : config.subItems()) {
-        auto subConfig = config.get(subItem);
-        j[subItem] = configValueToJson(*subConfig);
+    Json values = Json::object();
+    for (const auto &subItem : config.subItems()) {
+        if (auto subConfig = config.get(subItem)) {
+            values[subItem] = configValueToJson(*subConfig);
+        }
     }
-    return j;
+    return values;
 }
 
-nlohmann::json configValueToJson(const fcitx::Configuration &config) {
-    fcitx::RawConfig raw;
-    config.save(raw);
-    return configValueToJson(raw);
-}
-
-nlohmann::json configSpecToJson(const fcitx::RawConfig &config) {
-    // first level  -> Path1$Path2$...$Path_n$ConfigType
-    // second level -> OptionName
-    nlohmann::json spec;
-    auto groups = config.subItems();
-    for (const auto &group : groups) {
+Json configSpecToJson(const fcitx::RawConfig &config) {
+    // dumpDescription groups options as "Path1$...$ConfigType" => option name.
+    Json spec = Json::object();
+    for (const auto &group : config.subItems()) {
         auto groupConfig = config.get(group);
-        auto options = groupConfig->subItems();
-        for (const auto &option : options) {
+        for (const auto &option : groupConfig->subItems()) {
             auto optionConfig = groupConfig->get(option);
-            nlohmann::json &optSpec = jsonLocate(spec, group, option);
-            optSpec["Option"] = option;
+            Json &optionSpec = jsonLocate(spec, group, option);
+            optionSpec["Option"] = option;
             optionConfig->visitSubItems(
-                [&](const fcitx::RawConfig &config, const std::string &path) {
-                    optSpec[path] = configValueToJson(config);
+                [&optionSpec](const fcitx::RawConfig &value,
+                              const std::string &path) {
+                    optionSpec[path] = configValueToJson(value);
                     return true;
                 });
         }
@@ -225,41 +94,205 @@ nlohmann::json configSpecToJson(const fcitx::RawConfig &config) {
     return spec;
 }
 
-void mergeSpecAndValue(nlohmann::json &specJson,
-                       const nlohmann::json &valueJson) {
-    if (specJson.find("Type") != specJson.end()) {
-        specJson["Value"] = valueJson;
+/// Merge the actual option values into the spec tree.
+void mergeSpecAndValue(Json &spec, const Json &values) {
+    if (spec.find("Type") != spec.end()) {
+        spec["Value"] = values;
     }
-    for (auto &child : specJson["Children"]) {
-        const auto iter = valueJson.find(child["Option"]);
-        if (iter != valueJson.end()) {
-            mergeSpecAndValue(child, *iter);
+    auto children = spec.find("Children");
+    if (children == spec.end() || !children->is_array() ||
+        !values.is_object()) {
+        return;
+    }
+    for (auto &child : *children) {
+        auto option = child.find("Option");
+        if (option == child.end() || !option->is_string()) {
+            continue;
+        }
+        auto value = values.find(option->get_ref<const std::string &>());
+        if (value != values.end()) {
+            mergeSpecAndValue(child, *value);
         }
     }
 }
 
-nlohmann::json configSpecToJson(const fcitx::Configuration &config) {
-    fcitx::RawConfig rawDesc;
-    config.dumpDescription(rawDesc);
-    return configSpecToJson(rawDesc);
+Json configToJson(const fcitx::Configuration &config) {
+    fcitx::RawConfig description;
+    config.dumpDescription(description);
+    Json spec = configSpecToJson(description);
+
+    fcitx::RawConfig values;
+    config.save(values);
+    mergeSpecAndValue(spec, configValueToJson(values));
+    return spec;
 }
 
-nlohmann::json configToJson(const fcitx::Configuration &config) {
-    // specJson contains config definitions
-    auto specJson = configSpecToJson(config);
-    // valueJson contains actual values that user could change
-    auto valueJson = configValueToJson(config);
-    mergeSpecAndValue(specJson, valueJson);
-    return specJson;
+bool jsonFillRawConfigValues(const Json &j, fcitx::RawConfig &config) {
+    if (j.is_string()) {
+        config = j.get<std::string>();
+        return true;
+    }
+    if (!j.is_object()) {
+        return false;
+    }
+    for (const auto &[key, subJson] : j.items()) {
+        auto subConfig = config.get(key, true);
+        if (!subConfig || !jsonFillRawConfigValues(subJson, *subConfig)) {
+            return false;
+        }
+    }
+    return true;
 }
 
-static std::tuple<std::string, std::string>
-parseAddonUri(const std::string &uri) {
+std::optional<fcitx::RawConfig> jsonToRawConfig(const Json &j) {
+    fcitx::RawConfig config;
+    if (!jsonFillRawConfigValues(j, config)) {
+        return std::nullopt;
+    }
+    return config;
+}
+
+struct AddonUri {
+    std::string name;
+    std::string subPath;
+};
+
+AddonUri parseAddonUri(const std::string &uri) {
     auto addon = uri.substr(sizeof(addonConfigPrefix) - 1);
     auto pos = addon.find('/');
     if (pos == std::string::npos) {
-        return {addon, ""};
-    } else {
-        return {addon.substr(0, pos), addon.substr(pos + 1)};
+        return {std::move(addon), {}};
     }
+    return {addon.substr(0, pos), addon.substr(pos + 1)};
+}
+
+std::string getConfig(const std::string &uri) {
+    FCITX_DEBUG() << "getConfig " << uri;
+    return with_fcitx([&](Fcitx &fcitx) -> Json {
+               if (uri == globalConfigPath) {
+                   return configToJson(
+                       fcitx.instance()->globalConfig().config());
+               }
+               if (uri.starts_with(addonConfigPrefix)) {
+                   auto [addonName, subPath] = parseAddonUri(uri);
+                   auto *addonInfo = fcitx.addonMgr().addonInfo(addonName);
+                   if (!addonInfo) {
+                       return configError(std::format(
+                           R"(Addon "{}" does not exist)", addonName));
+                   }
+                   if (!addonInfo->isConfigurable()) {
+                       return configError(std::format(
+                           R"(Addon "{}" is not configurable)", addonName));
+                   }
+                   auto *addon = fcitx.addonMgr().addon(addonName, true);
+                   const auto *config =
+                       addon ? (subPath.empty() ? addon->getConfig()
+                                                : addon->getSubConfig(subPath))
+                             : nullptr;
+                   if (!config) {
+                       return configError(
+                           std::format(R"(Failed to get config for addon "{}")",
+                                       addonName));
+                   }
+                   return configToJson(*config);
+               }
+               if (uri.starts_with(imConfigPrefix)) {
+                   auto imName = uri.substr(sizeof(imConfigPrefix) - 1);
+                   auto *entry =
+                       fcitx.instance()->inputMethodManager().entry(imName);
+                   if (!entry) {
+                       return configError(std::format(
+                           R"(Input method "{}" doesn't exist)", imName));
+                   }
+                   if (!entry->isConfigurable()) {
+                       return configError(std::format(
+                           R"(Input method "{}" is not configurable)", imName));
+                   }
+                   auto *engine = fcitx.instance()->inputMethodEngine(imName);
+                   if (!engine) {
+                       return configError(std::format(
+                           R"(Failed to get engine for input method "{}")",
+                           imName));
+                   }
+                   const auto *config = engine->getConfigForInputMethod(*entry);
+                   if (!config) {
+                       return configError(std::format(
+                           R"(Failed to get config for input method "{}")",
+                           imName));
+                   }
+                   return configToJson(*config);
+               }
+               return configError(std::format(R"(Bad config URI "{}")", uri));
+           })
+        .dump();
+}
+
+} // namespace
+
+Json configValueToJson(const fcitx::Configuration &config) {
+    fcitx::RawConfig values;
+    config.save(values);
+    return configValueToJson(values);
+}
+
+std::string getConfig(const char *uri) { return getConfig(std::string(uri)); }
+
+bool setConfig(const char *uri_, const char *json_) {
+    FCITX_DEBUG() << "setConfig " << uri_ << " to " << json_;
+    auto document = parseJson(json_ ? json_ : "");
+    if (!document) {
+        FCITX_ERROR() << "Invalid config JSON for " << uri_;
+        return false;
+    }
+    auto config = jsonToRawConfig(*document);
+    if (!config) {
+        FCITX_ERROR() << "Unsupported config JSON for " << uri_;
+        return false;
+    }
+    auto uri = std::string(uri_);
+    if (uri == globalConfigPath) {
+        return with_fcitx([&](Fcitx &fcitx) {
+            auto &gc = fcitx.instance()->globalConfig();
+            gc.load(*config, true);
+            if (!gc.safeSave()) {
+                return false;
+            }
+            fcitx.instance()->reloadConfig();
+            return true;
+        });
+    }
+    if (uri.starts_with(addonConfigPrefix)) {
+        return with_fcitx([&](Fcitx &fcitx) {
+            auto [addonName, subPath] = parseAddonUri(uri);
+            auto *addon =
+                fcitx.instance()->addonManager().addon(addonName, true);
+            if (!addon) {
+                FCITX_ERROR() << "Failed to get addon";
+                return false;
+            }
+            FCITX_DEBUG() << "Saving addon config to: " << uri;
+            if (subPath.empty()) {
+                addon->setConfig(*config);
+            } else {
+                addon->setSubConfig(subPath, *config);
+            }
+            return true;
+        });
+    }
+    if (uri.starts_with(imConfigPrefix)) {
+        return with_fcitx([&](Fcitx &fcitx) {
+            auto im = uri.substr(sizeof(imConfigPrefix) - 1);
+            const auto *entry =
+                fcitx.instance()->inputMethodManager().entry(im);
+            auto *engine = fcitx.instance()->inputMethodEngine(im);
+            if (!entry || !engine) {
+                FCITX_ERROR() << "Failed to get input method";
+                return false;
+            }
+            FCITX_DEBUG() << "Saving input method config to: " << uri;
+            engine->setConfigForInputMethod(*entry, *config);
+            return true;
+        });
+    }
+    return false;
 }

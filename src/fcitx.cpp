@@ -2,7 +2,13 @@
 #include <algorithm>
 #include <atomic>
 #include <filesystem>
+#include <optional>
+#include <string>
+#include <string_view>
 #include <thread>
+#include <unordered_set>
+#include <utility>
+#include <vector>
 
 #include <fcitx-config/option.h>
 #include <fcitx-utils/i18n.h>
@@ -12,14 +18,24 @@
 #include <fcitx/menu.h>
 #include <fcitx/statusarea.h>
 #include <fcitx/userinterfacemanager.h>
-#include <nlohmann/json.hpp>
 
 #include "fcitx.h"
 #include "../fcitx5-beast/src/beast.h"
 #include "../keycode/keycode.h"
 #include "config/config-public.h"
 #include "isocodes.h"
+#include "json.h"
 #include "nativestreambuf.h"
+
+using fcitx5macos::ActionInfo;
+using fcitx5macos::AddonCategoryInfo;
+using fcitx5macos::AddonInfo;
+using fcitx5macos::InputMethodGroup;
+using fcitx5macos::InputMethodGroupInfo;
+using fcitx5macos::InputMethodInfo;
+using fcitx5macos::Json;
+using fcitx5macos::MenuKey;
+using fcitx5macos::parseJson;
 
 namespace fs = std::filesystem;
 
@@ -271,14 +287,47 @@ void reload() {
     instance->inputMethodManager().load();
 }
 
+namespace {
+
+InputMethodInfo describeInputMethod(const fcitx::InputMethodEntry &entry,
+                                    std::string layout = {}) {
+    std::string displayName = entry.nativeName();
+    if (displayName.empty()) {
+        displayName = entry.name();
+    }
+    if (displayName.empty()) {
+        displayName = entry.uniqueName();
+    }
+    return {
+        .name = entry.uniqueName(),
+        .displayName = std::move(displayName),
+        .languageCode = entry.languageCode(),
+        .isKeyboard = entry.isKeyboard(),
+        .layout = std::move(layout),
+    };
+}
+
+std::string_view addonCategoryName(fcitx::AddonCategory category) {
+    switch (category) {
+    case fcitx::AddonCategory::InputMethod:
+        return "Input Method";
+    case fcitx::AddonCategory::Frontend:
+        return "Frontend";
+    case fcitx::AddonCategory::Loader:
+        return "Loader";
+    case fcitx::AddonCategory::Module:
+        return "Module";
+    case fcitx::AddonCategory::UI:
+        return "UI";
+    }
+    return "";
+}
+
+} // namespace
+
 std::string imGetGroupNames() noexcept {
     return with_fcitx([](Fcitx &fcitx) {
-        nlohmann::json j;
-        auto groups = fcitx.instance()->inputMethodManager().groups();
-        for (const auto &g : groups) {
-            j.push_back(g);
-        }
-        return j.dump();
+        return Json(fcitx.instance()->inputMethodManager().groups()).dump();
     });
 }
 
@@ -294,30 +343,16 @@ void imSetCurrentGroup(const char *groupName) noexcept {
     });
 }
 
-static nlohmann::json json_describe_im(const fcitx::InputMethodEntry &entry,
-                                       const std::string &layout = "") {
-    nlohmann::json j;
-    j["name"] = entry.uniqueName();
-    j["displayName"] = entry.nativeName() != "" ? entry.nativeName()
-                       : entry.name() != ""     ? entry.name()
-                                                : entry.uniqueName();
-    j["languageCode"] = entry.languageCode();
-    j["isKeyboard"] = entry.isKeyboard();
-    j["layout"] = layout;
-    return j;
-}
-
 std::string imGetCurrentGroup() noexcept {
-    return with_fcitx([](Fcitx &fcitx) noexcept {
-        nlohmann::json j;
+    return with_fcitx([](Fcitx &fcitx) {
         auto &imMgr = fcitx.instance()->inputMethodManager();
-        auto group = imMgr.currentGroup();
-        for (const auto &im : group.inputMethodList()) {
+        std::vector<InputMethodInfo> inputMethods;
+        for (const auto &im : imMgr.currentGroup().inputMethodList()) {
             if (auto entry = imMgr.entry(im.name())) {
-                j.push_back(json_describe_im(*entry));
+                inputMethods.push_back(describeInputMethod(*entry));
             }
         }
-        return j.dump();
+        return Json(inputMethods).dump();
     });
 }
 
@@ -346,55 +381,64 @@ void imAddToCurrentGroup(const char *imName) noexcept {
 std::string imGetGroups() noexcept {
     return with_fcitx([](Fcitx &fcitx) {
         auto &imMgr = fcitx.instance()->inputMethodManager();
-        auto groups = imMgr.groups();
-        nlohmann::json j;
-        for (const auto &groupName : groups) {
-            if (auto group = imMgr.group(groupName)) {
-                nlohmann::json g;
-                g["name"] = groupName;
-                g["layout"] = group->defaultLayout();
-                auto ims = nlohmann::json::array();
-                for (const auto &im : group->inputMethodList()) {
-                    if (auto entry = imMgr.entry(im.name())) {
-                        ims.push_back(json_describe_im(*entry, im.layout()));
-                    }
-                }
-                g["inputMethods"] = ims;
-                j.push_back(g);
+        std::vector<InputMethodGroupInfo> groups;
+        for (const auto &groupName : imMgr.groups()) {
+            auto group = imMgr.group(groupName);
+            if (!group) {
+                continue;
             }
+            InputMethodGroupInfo info{.name = groupName,
+                                      .layout = group->defaultLayout()};
+            for (const auto &im : group->inputMethodList()) {
+                if (auto entry = imMgr.entry(im.name())) {
+                    info.inputMethods.push_back(
+                        describeInputMethod(*entry, im.layout()));
+                }
+            }
+            groups.push_back(std::move(info));
         }
-        return j.dump();
+        return Json(groups).dump();
     });
 }
 
 void imSetGroups(const char *json) noexcept {
-    auto j = nlohmann::json::parse(json);
-    with_fcitx([j = std::move(j)](Fcitx &fcitx) {
+    auto document = parseJson(json ? json : "");
+    if (!document || !document->is_array()) {
+        FCITX_WARN() << "Ignoring invalid input method groups";
+        return;
+    }
+    std::vector<InputMethodGroup> groups;
+    try {
+        groups = document->get<std::vector<InputMethodGroup>>();
+    } catch (const Json::exception &e) {
+        FCITX_WARN() << "Ignoring invalid input method groups: " << e.what();
+        return;
+    }
+
+    with_fcitx([groups = std::move(groups)](Fcitx &fcitx) {
         auto &imMgr = fcitx.instance()->inputMethodManager();
         std::unordered_set<std::string> liveGroups;
-        for (const auto &g : j) {
-            liveGroups.insert(g["name"]);
-            if (!imMgr.group(g["name"])) {
-                imMgr.addEmptyGroup(g["name"]);
+        for (const auto &groupConfig : groups) {
+            liveGroups.insert(groupConfig.name);
+            if (!imMgr.group(groupConfig.name)) {
+                imMgr.addEmptyGroup(groupConfig.name);
             }
-            auto updated = *imMgr.group(g["name"]);
-            auto layoutIt = g.find("layout");
-            if (layoutIt != g.end() && layoutIt->is_string()) {
-                updated.setDefaultLayout(*layoutIt);
+            auto group = *imMgr.group(groupConfig.name);
+            if (groupConfig.layout) {
+                group.setDefaultLayout(*groupConfig.layout);
             }
-            auto &imList = updated.inputMethodList();
-            imList.clear();
-            for (const auto &im : g["inputMethods"]) {
-                auto &item = imList.emplace_back(im["name"]);
-                auto imLayoutIt = im.find("layout");
-                if (imLayoutIt != im.end() && imLayoutIt->is_string()) {
-                    item.setLayout(*imLayoutIt);
+            auto &inputMethods = group.inputMethodList();
+            inputMethods.clear();
+            for (const auto &itemConfig : groupConfig.inputMethods) {
+                auto &item = inputMethods.emplace_back(itemConfig.name);
+                if (itemConfig.layout) {
+                    item.setLayout(*itemConfig.layout);
                 }
             }
-            imMgr.setGroup(updated);
+            imMgr.setGroup(std::move(group));
         }
         for (const auto &groupName : imMgr.groups()) {
-            if (!liveGroups.count(groupName)) {
+            if (!liveGroups.contains(groupName)) {
                 imMgr.removeGroup(groupName);
             }
         }
@@ -471,45 +515,42 @@ std::string imGetCurrentIMName() noexcept {
 
 std::string imGetAvailableIMs() noexcept {
     return with_fcitx([](Fcitx &fcitx) {
-        nlohmann::json j;
+        std::vector<InputMethodInfo> inputMethods;
         fcitx.instance()->inputMethodManager().foreachEntries(
-            [&j](const fcitx::InputMethodEntry &entry) {
-                j.push_back(json_describe_im(entry));
+            [&inputMethods](const fcitx::InputMethodEntry &entry) {
+                inputMethods.push_back(describeInputMethod(entry));
                 return true;
             });
-        return j.dump();
+        return Json(inputMethods).dump();
     });
 }
 
-const char *addon_category_name[] = {"Input Method", "Frontend", "Loader",
-                                     "Module", "UI"};
-
 std::string getAddons() noexcept {
     return with_fcitx([](Fcitx &fcitx) {
-        auto instance = fcitx.instance();
-        auto j = nlohmann::json::array();
+        auto *instance = fcitx.instance();
+        std::vector<AddonCategoryInfo> categories;
         for (auto category :
              {fcitx::AddonCategory::Frontend, fcitx::AddonCategory::Loader,
               fcitx::AddonCategory::Module}) {
-            auto addons = nlohmann::json::array();
-            auto names = instance->addonManager().addonNames(category);
-            for (const auto &name : names) {
-                const auto *info = instance->addonManager().addonInfo(name);
-                if (!info || !info->isConfigurable()) {
+            AddonCategoryInfo info{
+                .id = static_cast<int>(category),
+                .name = std::string(addonCategoryName(category))};
+            for (const auto &name :
+                 instance->addonManager().addonNames(category)) {
+                const auto *addon = instance->addonManager().addonInfo(name);
+                if (!addon || !addon->isConfigurable()) {
                     continue;
                 }
-                addons.push_back(
-                    nlohmann::json{{"id", info->uniqueName()},
-                                   {"name", info->name().match()},
-                                   {"comment", info->comment().match()}});
+                info.addons.push_back(
+                    AddonInfo{.id = addon->uniqueName(),
+                              .name = addon->name().match(),
+                              .comment = addon->comment().match()});
             }
-            if (!addons.empty()) {
-                j.push_back({{"id", category},
-                             {"name", addon_category_name[(int)category]},
-                             {"addons", addons}});
+            if (!info.addons.empty()) {
+                categories.push_back(std::move(info));
             }
         }
-        return j.dump();
+        return Json(categories).dump();
     });
 }
 
@@ -525,84 +566,87 @@ bool isRegexValid(const char *regex) noexcept {
     return fcitx::RegexConstrain().check(regex);
 }
 
-static nlohmann::json keyToJson(const fcitx::Key &key) {
+namespace {
+
+/// Serialize a key as a menu shortcut, or nothing if it cannot be represented.
+std::optional<MenuKey> keyToJson(const fcitx::Key &key) {
     auto [sym, functionKey] = fcitx_keysym_to_osx_menu_key(key.sym());
     if (sym.empty() && functionKey == 0) {
-        return nullptr;
+        return std::nullopt;
     }
-    return {{"sym", std::move(sym)},
-            {"functionKey", functionKey},
-            {"states", fcitx_keystates_to_osx_modifiers(key.states())}};
+    return MenuKey{.sym = std::move(sym),
+                   .functionKey = functionKey,
+                   .states = fcitx_keystates_to_osx_modifiers(key.states())};
 }
+
+ActionInfo describeAction(fcitx::Action &action, fcitx::InputContext *ic) {
+    ActionInfo info{
+        .id = action.id(),
+        .name = action.name(),
+        .description = action.shortText(ic),
+        .separator = action.isSeparator(),
+    };
+    if (action.isCheckable()) {
+        info.checked = action.isChecked(ic);
+    }
+    if (auto *menu = action.menu()) {
+        for (auto *subaction : menu->actions()) {
+            info.children.push_back(describeAction(*subaction, ic));
+        }
+    }
+    for (const auto &key : action.hotkey()) {
+        if (auto hotkey = keyToJson(key)) {
+            info.hotkeys.push_back(std::move(*hotkey));
+        }
+    }
+    return info;
+}
+
+} // namespace
 
 std::string imGetToggleKey() noexcept {
     return with_fcitx([](Fcitx &fcitx) {
         const auto &keys = fcitx.instance()->globalConfig().triggerKeys();
         if (keys.empty()) {
-            return std::string("null");
+            return Json(nullptr).dump();
         }
         const auto &key = keys.front();
-        return nlohmann::json{
-            {"key", keyToJson(key)},
-            {"modifierOnly", key.isModifier() ? nlohmann::json(key.toString())
-                                              : nlohmann::json(nullptr)}}
+        Json keySpec = nullptr;
+        if (auto menuKey = keyToJson(key)) {
+            keySpec = Json(*menuKey);
+        }
+        return Json{{"key", std::move(keySpec)},
+                    {"modifierOnly",
+                     key.isModifier() ? Json(key.toString()) : Json(nullptr)}}
             .dump();
     });
 }
 
 std::string imGetSwitchKeys() noexcept {
     return with_fcitx([](Fcitx &fcitx) {
-        auto j = nlohmann::json::object();
+        Json keysByName = Json::object();
         const auto keys = imSelectorSwitchKeys(fcitx);
         const auto &list = fcitx.instance()
                                ->inputMethodManager()
                                .currentGroup()
                                .inputMethodList();
         for (size_t i = 0; i < keys.size() && i < list.size(); ++i) {
-            auto key = keyToJson(keys[i]);
-            if (!key.is_null()) {
-                j[list[i].name()] = std::move(key);
+            if (auto key = keyToJson(keys[i])) {
+                keysByName[list[i].name()] = Json(*key);
             }
         }
-        return j.dump();
+        return keysByName.dump();
     });
-}
-
-static nlohmann::json actionToJson(fcitx::Action *action,
-                                   fcitx::InputContext *ic) {
-    nlohmann::json j;
-    j["id"] = action->id();
-    j["name"] = action->name();
-    j["desc"] = action->shortText(ic);
-    if (action->isSeparator()) {
-        j["separator"] = true;
-    }
-    if (action->isCheckable()) {
-        bool checked = action->isChecked(ic);
-        j["checked"] = checked;
-    }
-    if (auto *menu = action->menu()) {
-        for (auto *subaction : menu->actions()) {
-            j["children"].emplace_back(actionToJson(subaction, ic));
-        }
-    }
-    for (const auto &key : action->hotkey()) {
-        auto hotkey = keyToJson(key);
-        if (!hotkey.is_null()) {
-            j["hotkey"].push_back(std::move(hotkey));
-        }
-    }
-    return j;
 }
 
 /// Return a json array that describes the menu structure, if the most
 /// recent IC has some actions.
 ///
-/// Each array element has a structure like:
-/// type Item = { name: str, desc: str, checked?: bool, children: Array<Item>? }
+/// type Item = { id: int, name: str, desc: str, separator?: bool,
+///               checked?: bool, children: Array<Item>?, hotkey: Array<Key>? }
 std::string getActions() noexcept {
     return with_fcitx([](Fcitx &fcitx) {
-        nlohmann::json j = nlohmann::json::array();
+        std::vector<ActionInfo> actions;
         if (auto *ic = fcitx.instance()->mostRecentInputContext()) {
             auto &statusArea = ic->statusArea();
             for (auto *action : statusArea.allActions()) {
@@ -610,10 +654,10 @@ std::string getActions() noexcept {
                     // Not registered with UI manager.
                     continue;
                 }
-                j.emplace_back(actionToJson(action, ic));
+                actions.push_back(describeAction(*action, ic));
             }
         }
-        return j.dump();
+        return Json(actions).dump();
     });
 }
 
