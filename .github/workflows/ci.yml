@@ -62,6 +62,10 @@ jobs:
           brew install cmake extra-cmake-modules gettext librsvg ninja pkgconf qpdf
           ./scripts/install-deps.sh ${{ matrix.arch }}
           npm i -g pnpm
+          # Temporary: @mischnic/json-sourcemap 0.1.1 is incompatible with
+          # @lezer/lr 1.4.x and breaks the Parcel build. Remove after the
+          # fcitx5-webview submodule pins a working version or adds a lockfile.
+          printf '\noverrides:\n  "@mischnic/json-sourcemap": 0.1.0\n' >> fcitx5-webview/pnpm-workspace.yaml
           pnpm --prefix=fcitx5-webview i
 
       - name: Build
