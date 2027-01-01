@@ -123,6 +123,8 @@ jobs:
   compare:
     if: ${{ github.event_name == 'pull_request' }}
     needs: build
+    permissions:
+      pull-requests: write
     uses: ./.github/workflows/compare.yml
 
   release:
