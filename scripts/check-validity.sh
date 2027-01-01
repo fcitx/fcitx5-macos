@@ -17,22 +17,26 @@ if [[ -z $deployment_target ]]; then
 fi
 
 cd /Library/Input\ Methods/Fcitx5.app/Contents
-libs=(MacOS/Fcitx5)
-libs+=($(ls lib/libFcitx5{Config,Core,Utils}.dylib))
-libs+=($(ls lib/fcitx5/*.so))
-libs+=(lib/fcitx5/libexec/comp-spell-dict)
+libs=(MacOS/Fcitx5 bin/fcitx5-comp-spell-dict)
+libs+=(lib/libFcitx5{Config,Core,Utils}.dylib lib/fcitx5/*.so)
 
 for lib in "${libs[@]}"; do
-  if otool -L $lib | grep '/usr/local\|/opt/homebrew'; then
-    otool -L $lib
+  deps=$(otool -L "$lib")
+  load_commands=$(otool -l "$lib")
+  # otool can exit successfully for a non-Mach-O file.
+  if [[ $load_commands != *LC_SEGMENT* ]]; then
+    echo "No Mach-O load commands found in $lib" >&2
+    exit 1
+  fi
+  if grep '/usr/local\|/opt/homebrew' <<< "$deps"; then
+    echo "$deps"
     has_homebrew_deps=1
   fi
-  if otool -l $lib | grep -A2 LC_RPATH | grep Xcode; then
-    otool -l $lib | grep -A2 LC_RPATH
+  if grep -A2 LC_RPATH <<< "$load_commands" | grep Xcode; then
+    grep -A2 LC_RPATH <<< "$load_commands"
     has_xcode_rpath=2
   fi
-  n_dylib=$(otool -L MacOS/Fcitx5 | grep rpath | wc -l | xargs)
-  if [[ $n_dylib != 3 ]]; then
+  if [[ $lib == MacOS/Fcitx5 && $(grep -c rpath <<< "$deps") != 3 ]]; then
     has_extra_dylib=4
   fi
 done
