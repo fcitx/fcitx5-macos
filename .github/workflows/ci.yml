@@ -130,6 +130,8 @@ jobs:
   release:
     needs: build
     if: ${{ github.event_name != 'pull_request' }}
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
       - name: Download artifact
