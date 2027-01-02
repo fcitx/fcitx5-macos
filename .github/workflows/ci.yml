@@ -51,7 +51,7 @@ jobs:
 
       - uses: maxim-lobanov/setup-xcode@v1
         with:
-          xcode-version: 27.1
+          xcode-version: 27.3
 
       # Ensure everything we use is up-to-date, including those already provided by image,
       # as it's the only way to unify with local development. But skip dependents to save time.
@@ -120,13 +120,11 @@ jobs:
           path: |
             version.json
 
-      - name: Setup tmate session
-        if: ${{ failure() }}
-        uses: mxschmitt/action-tmate@v3
-
   compare:
     if: ${{ github.event_name == 'pull_request' }}
     needs: build
+    permissions:
+      pull-requests: write
     uses: ./.github/workflows/compare.yml
 
   release:
