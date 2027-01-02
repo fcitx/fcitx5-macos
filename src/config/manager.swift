@@ -3,26 +3,33 @@ import Logging
 import SwiftUI
 
 func getConfig(_ uri: String) -> [String: Any] {
-  guard let data = String(Fcitx.getConfig(uri)).data(using: .utf8),
-    let json = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any]
-  else {
+  let data = Data(String(Fcitx.getConfig(uri)).utf8)
+  do {
+    guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+      FCITX_ERROR("Unexpected config JSON for \(uri)")
+      return ["ERROR": "Failed to get config"]
+    }
+    return json
+  } catch {
+    FCITX_ERROR("Failed to parse config JSON for \(uri): \(error)")
     return ["ERROR": "Failed to get config"]
   }
-  return json
 }
 
 func setConfig(_ uri: String, _ option: String, _ value: Any) {
   let object = option.isEmpty ? value : [option: value]
-  guard
-    JSONSerialization.isValidJSONObject(object),
-    let data = try? JSONSerialization.data(
-      withJSONObject: object),
-    let jsonString = String(data: data, encoding: .utf8)
-  else {
-    FCITX_ERROR("Failed to set config")
+  // JSONSerialization raises an Objective-C exception for a non-container
+  // top-level object, which Swift cannot catch.
+  guard JSONSerialization.isValidJSONObject(object) else {
+    FCITX_ERROR("Invalid config object for \(uri)/\(option)")
     return
   }
-  Fcitx.setConfig(uri, jsonString)
+  do {
+    let data = try JSONSerialization.data(withJSONObject: object)
+    Fcitx.setConfig(uri, String(decoding: data, as: UTF8.self))
+  } catch {
+    FCITX_ERROR("Failed to encode config for \(uri)/\(option): \(error)")
+  }
 }
 
 func extractValue(_ config: [String: Any], reset: Bool) -> Any {
@@ -94,6 +101,9 @@ class ConfigManager: ObservableObject {
   }
 
   func reset() {
+    guard error == nil, !config.isEmpty else {
+      return
+    }
     set(extractValue(self.config, reset: true))
   }
 

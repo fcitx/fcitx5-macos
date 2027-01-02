@@ -1,9 +1,11 @@
 #include <unistd.h>
 #include <iostream>
-#include <nlohmann/json.hpp>
 #include "fcitx-public.h"
 #include "fcitx-utils/log.h"
+#include "../src/json.h"
 #include "config/config-public.h"
+
+using fcitx5macos::Json;
 
 int main() {
     start_fcitx_thread("C");
@@ -14,17 +16,16 @@ int main() {
 
     // Can get config.
     {
-        auto j = nlohmann::json::parse(getConfig("fcitx://config/global"));
+        auto j = Json::parse(getConfig("fcitx://config/global"));
+        FCITX_ASSERT(j.is_object() && j.find("ERROR") == j.end());
+    }
+    {
+        auto j = Json::parse(getConfig("fcitx://config/addon/unicode"));
         FCITX_ASSERT(j.is_object() && j.find("ERROR") == j.end());
     }
     {
         auto j =
-            nlohmann::json::parse(getConfig("fcitx://config/addon/unicode"));
-        FCITX_ASSERT(j.is_object() && j.find("ERROR") == j.end());
-    }
-    {
-        auto j = nlohmann::json::parse(
-            getConfig("fcitx://config/inputmethod/keyboard-us"));
+            Json::parse(getConfig("fcitx://config/inputmethod/keyboard-us"));
         FCITX_ASSERT(j.is_object() && j.find("ERROR") == j.end());
     }
 
@@ -34,10 +35,9 @@ int main() {
     // Can set config
     std::vector<std::string> values{"False", "True"};
     for (const auto &value : values) {
-        nlohmann::json j{{"Behavior", {{"ActiveByDefault", value}}}};
+        Json j{{"Behavior", {{"ActiveByDefault", value}}}};
         FCITX_ASSERT(setConfig("fcitx://config/global", j.dump().c_str()));
-        auto updated =
-            nlohmann::json::parse(getConfig("fcitx://config/global"));
+        auto updated = Json::parse(getConfig("fcitx://config/global"));
         for (const auto &child : updated["Children"]) {
             if (child["Option"] == "Behavior") {
                 for (const auto &grand_child : child["Children"]) {

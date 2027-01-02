@@ -1,5 +1,4 @@
 import Fcitx
-import Logging
 import SwiftUI
 
 public class InputMethodConfigController: ConfigWindowController {
@@ -300,17 +299,11 @@ struct InputMethodConfigView: View {
     }
 
     func save() {
-      do {
-        let data = try JSONEncoder().encode(groups)
-        if let jsonStr = String(data: data, encoding: .utf8) {
-          Fcitx.imSetGroups(jsonStr)
-        } else {
-          FCITX_ERROR("Couldn't save input method groups: failed to encode data as UTF-8")
-        }
-        load()
-      } catch {
-        FCITX_ERROR("Couldn't save input method groups: \(error)")
+      guard let jsonStr = encodeJSON(groups) else {
+        return
       }
+      Fcitx.imSetGroups(jsonStr)
+      load()
     }
 
     func addGroup(_ name: String) {

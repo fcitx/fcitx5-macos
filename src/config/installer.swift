@@ -25,17 +25,17 @@ func getPluginDescriptor(_ plugin: String) -> URL {
   return pluginDir.appendingPathComponent(plugin + ".json")
 }
 
-func getFilesFromDescriptor(_ descriptor: URL) -> [String] {
-  guard descriptor.exists() else { return [] }
-  guard let json = readJSON(descriptor) as? [String: Any] else {
-    FCITX_WARN("Skipped invalid JSON \(descriptor.localPath())")
-    return []
-  }
-  return json["files"] as? [String] ?? []
+/// Return the files installed by a plugin, or nil if the descriptor is missing
+/// or its file list cannot be read. An empty list means the descriptor is valid
+/// and declares no files.
+func getFilesFromDescriptor(_ descriptor: URL) -> [String]? {
+  guard descriptor.exists() else { return nil }
+  return readJSON(descriptor, as: PluginDescriptor.self)?.files
 }
 
 func extractPlugin(_ plugin: String, native: Bool) -> Bool {
   let descriptor = getPluginDescriptor(plugin)
+  let descriptorExisted = descriptor.exists()
   let oldFiles = getFilesFromDescriptor(descriptor)
 
   mkdirP(libraryDir.localPath())
@@ -45,11 +45,17 @@ func extractPlugin(_ plugin: String, native: Bool) -> Bool {
 
   if ret {
     let newFiles = getFilesFromDescriptor(descriptor)
-    let removedFiles = oldFiles.filter { !newFiles.contains($0) }
-    if removedFiles.count > 0 {
-      FCITX_INFO("Removing \(removedFiles) which are no longer needed")
-      for file in removedFiles {
-        let _ = removeFile(libraryDir.appendingPathComponent(file))
+    if descriptorExisted {
+      if let oldFiles, let newFiles {
+        let removedFiles = oldFiles.filter { !newFiles.contains($0) }
+        if removedFiles.count > 0 {
+          FCITX_INFO("Removing \(removedFiles) which are no longer needed")
+          for file in removedFiles {
+            let _ = removeFile(libraryDir.appendingPathComponent(file))
+          }
+        }
+      } else {
+        FCITX_WARN("Skipping cleanup for \(plugin): cannot read descriptor file list")
       }
     }
   }
@@ -99,6 +105,7 @@ func checkMainUpdate() async -> (
     }
     return (true, latestCompatible, latest, stable)
   } catch {
+    FCITX_WARN("Failed to check for updates: \(error)")
     return (false, false, nil, nil)
   }
 }

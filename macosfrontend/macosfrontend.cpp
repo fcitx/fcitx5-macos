@@ -18,12 +18,16 @@
 #include <fcitx/inputmethodentry.h>
 #include <fcitx/inputmethodmanager.h>
 #include <fcitx/inputpanel.h>
-#include <nlohmann/json.hpp>
 
 #include "../deps/url-filter/src/url-filter.hpp"
 #include "../fcitx5/src/modules/clipboard/clipboard_public.h"
+#include "json.h"
 
 namespace fcitx {
+
+using fcitx5macos::AppIMConfig;
+using fcitx5macos::Json;
+using fcitx5macos::parseJson;
 
 bool chinesePunctuation = false;
 bool rimePunctuation = false;
@@ -143,15 +147,15 @@ void MacosFrontend::updateConfig() {
     pollPasteboard();
     appDefaultIMCache_.clear();
     for (const auto &item : config_.appDefaultIM.value()) {
+        auto document = parseJson(item);
+        if (!document) {
+            FCITX_WARN() << "Failed to parse appDefaultIM: " << item;
+            continue;
+        }
         try {
-            auto j = nlohmann::json::parse(item);
-            auto app = j["appId"];
-            auto im = j["imName"];
-            if (app.is_string() && im.is_string()) {
-                appDefaultIMCache_[app.get<std::string>()] =
-                    im.get<std::string>();
-            }
-        } catch (const std::exception &e) {
+            auto appConfig = document->get<AppIMConfig>();
+            appDefaultIMCache_[appConfig.appId] = appConfig.imName;
+        } catch (const Json::exception &) {
             FCITX_WARN() << "Failed to parse appDefaultIM: " << item;
         }
     }
@@ -407,8 +411,6 @@ void MacosInputContext::updatePreeditImpl() {
 }
 
 std::string MacosInputContext::popState(bool accepted, const Key &key) {
-    nlohmann::json j;
-
     // We translated Chinese punctuations to ASCII in
     // osx_unicode_to_fcitx_keysym, but there is functionality of "use ASCII
     // punctuation after alpha/digit", which is implemented by not accepting key
@@ -419,18 +421,19 @@ std::string MacosInputContext::popState(bool accepted, const Key &key) {
     auto utf8 = Key::keySymToUTF8(key.sym());
     bool isPunct =
         utf8.size() == 1 && std::ispunct(static_cast<unsigned char>(utf8[0]));
+    auto commit = state_.commit;
+    auto isAccepted = accepted;
     if (::pinyinKeyboard && !accepted && state_.commit.empty() &&
         noModExceptShift && isPunct) {
-        j["commit"] = std::move(utf8);
-        j["accepted"] = true;
-    } else {
-        j["commit"] = state_.commit;
-        j["accepted"] = accepted;
+        commit = std::move(utf8);
+        isAccepted = true;
     }
 
-    j["preedit"] = state_.preedit;
-    j["caretPos"] = state_.caretPos;
-    j["dummyPreedit"] = state_.dummyPreedit || state_.vimPreedit;
+    Json j = {{"commit", std::move(commit)},
+              {"accepted", isAccepted},
+              {"preedit", state_.preedit},
+              {"caretPos", state_.caretPos},
+              {"dummyPreedit", state_.dummyPreedit || state_.vimPreedit}};
     resetState();
     return j.dump();
 }

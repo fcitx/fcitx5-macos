@@ -50,10 +50,8 @@ struct AppIMView: OptionViewProtocol {
   private func update(path: String, name: String) {
     let appId = bundleIdentifier(path)
     let config = AppIMConfig(appId: appId, appPath: path, imName: name)
-    if let jsonData = try? JSONEncoder().encode(config),
-      let jsonStr = String(data: jsonData, encoding: .utf8)
-    {
-      value = jsonStr
+    if let json = encodeJSON(config) {
+      value = json
     }
   }
 

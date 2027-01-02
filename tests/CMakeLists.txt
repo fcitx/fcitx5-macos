@@ -30,6 +30,10 @@ add_executable(layout-cpp testlayout.cpp)
 target_link_libraries(layout-cpp Fcitx5Objs)
 add_test(NAME layout-cpp COMMAND layout-cpp)
 
+# JSON wire formats shared with the Swift UI
+add_executable(json-cpp testjson.cpp)
+add_test(NAME json-cpp COMMAND json-cpp)
+
 add_executable(KeySwift testkey.swift
     ${PROJECT_SOURCE_DIR}/src/config/keycode.swift
     ${PROJECT_SOURCE_DIR}/src/config/keyrecorder.swift

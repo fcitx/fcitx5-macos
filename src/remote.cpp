@@ -1,6 +1,13 @@
 #include "fcitx.h"
 
-using json = nlohmann::json;
+#include <string>
+#include <string_view>
+#include <utility>
+#include <format>
+
+#include "json.h"
+
+using fcitx5macos::parseJson;
 
 std::pair<bool, std::string> remoteHandler(const std::string_view command,
                                            const char *body) {
@@ -24,17 +31,16 @@ std::pair<bool, std::string> remoteHandler(const std::string_view command,
             return {true, imGetCurrentIMName() + "\n"};
         }
         if (command == "s") {
-            try {
-                auto j = json::parse(body);
-                if (!j.is_array() || j.size() != 1 || !j[0].is_string()) {
-                    return {false, "Invalid array\n"};
-                }
-                auto im = j[0].get<std::string>();
-                imSetCurrentIM(im.c_str());
-                return {true, ""};
-            } catch (const std::exception &e) {
+            auto document = parseJson(body ? body : "");
+            if (!document) {
                 return {false, "Invalid JSON\n"};
             }
+            if (!document->is_array() || document->size() != 1 ||
+                !(*document)[0].is_string()) {
+                return {false, "Invalid array\n"};
+            }
+            imSetCurrentIM((*document)[0].get<std::string>().c_str());
+            return {true, ""};
         }
         return {false, "Unknown command\n"};
     });

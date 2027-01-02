@@ -13,6 +13,30 @@ struct Plugin: Identifiable, Hashable {
   var dependencies: [String] = []
 }
 
+struct PluginDescriptor: Decodable {
+  let files: [String]?
+  let version: String?
+  let dataVersion: String?
+  let inputMethods: [String]?
+
+  enum CodingKeys: String, CodingKey {
+    case files
+    case version
+    case dataVersion = "data_version"
+    case inputMethods = "input_methods"
+  }
+
+  // Decode fields independently so one malformed field does not hide the
+  // others, especially the file list used by the installer.
+  init(from decoder: Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    files = try? container.decode([String].self, forKey: .files)
+    version = try? container.decode(String.self, forKey: .version)
+    dataVersion = try? container.decode(String.self, forKey: .dataVersion)
+    inputMethods = try? container.decode([String].self, forKey: .inputMethods)
+  }
+}
+
 private let pluginMap = officialPlugins.reduce(into: [String: Plugin]()) { result, plugin in
   result[plugin.id] = plugin
 }
@@ -28,18 +52,15 @@ private func getInstalledPlugins() -> [Plugin] {
 
 private func getVersion(_ plugin: String, native: Bool) -> String {
   let descriptor = getPluginDescriptor(plugin)
-  guard let json = readJSON(descriptor) as? [String: Any] else {
+  guard let info = readJSON(descriptor, as: PluginDescriptor.self) else {
     return ""
   }
-  return native ? json["version"] as? String ?? "" : json["data_version"] as? String ?? ""
+  return native ? info.version ?? "" : info.dataVersion ?? ""
 }
 
 private func getAutoAddIms(_ plugin: String) -> [String] {
   let descriptor = getPluginDescriptor(plugin)
-  guard let json = readJSON(descriptor) as? [String: Any] else {
-    return []
-  }
-  return json["input_methods"] as? [String] ?? []
+  return readJSON(descriptor, as: PluginDescriptor.self)?.inputMethods ?? []
 }
 
 private func autoAddIMs(_ plugins: [String]) {
@@ -73,9 +94,14 @@ class PluginVM: ObservableObject {
 private struct Meta: Codable {
   struct Plugin: Codable {
     let name: String
-    // swift-format-ignore: AlwaysUseLowerCamelCase
-    let data_version: String
+    let dataVersion: String
     let version: String?
+
+    enum CodingKeys: String, CodingKey {
+      case name
+      case dataVersion = "data_version"
+      case version
+    }
   }
   let plugins: [Plugin]
 }
@@ -96,7 +122,7 @@ func checkPluginUpdate(_ tag: String) async -> (
       result[plugin.name] = plugin.version
     }
     let dataVersionMap = meta.plugins.reduce(into: [String: String]()) { result, plugin in
-      result[plugin.name] = plugin.data_version
+      result[plugin.name] = plugin.dataVersion
     }
     for plugin in getInstalledPlugins() {
       if let version = nativeVersionMap[plugin.id],
@@ -112,6 +138,7 @@ func checkPluginUpdate(_ tag: String) async -> (
     }
     return (true, nativePlugins, dataPlugins)
   } catch {
+    FCITX_WARN("Failed to check for plugin updates: \(error)")
     return (false, [], [])
   }
 }
@@ -195,9 +222,13 @@ struct PluginView: View {
     processing = true
     for selectedPlugin in selectedInstalled {
       let descriptor = getPluginDescriptor(selectedPlugin)
+      guard let files = getFilesFromDescriptor(descriptor) else {
+        FCITX_ERROR("Skipping uninstall of \(selectedPlugin): cannot read descriptor")
+        continue
+      }
       // Plugins don't have shared files.
       // https://github.com/fcitx-contrib/fcitx5-plugins/blob/master/scripts/check-shared-files.py
-      for file in getFilesFromDescriptor(descriptor) {
+      for file in files {
         let _ = removeFile(libraryDir.appendingPathComponent(file))
       }
       let _ = removeFile(descriptor)

@@ -1,8 +1,14 @@
-#include <nlohmann/json.hpp>
+#include <string>
+#include <utility>
+
 #include <xkbcommon/xkbcommon.h>
+
 #include "fcitx-public.h"
 #include "../fcitx5/src/lib/fcitx-utils/key.h"
 #include "../keycode/keycode-public.h"
+#include "json.h"
+
+using fcitx5macos::Json;
 
 std::string getSymbolsOfLayout(const char *layout, bool shift) noexcept {
     auto [ctx, keymap] = make_xkb_keymap(layout);
@@ -23,33 +29,30 @@ std::string getSymbolsOfLayout(const char *layout, bool shift) noexcept {
                                                "AB05", "AB06", "AB07", "AB08",
                                                "AB09", "AB10"};
 
-    auto getRow = [&](auto &keys, bool s) {
-        nlohmann::json row = nlohmann::json::array();
+    auto getRow = [&](const auto &keys, bool shifted) {
+        Json row = Json::array();
         for (const auto &keyName : keys) {
             xkb_keycode_t key = xkb_keymap_key_by_name(keymap, keyName);
             std::string utf8;
             if (key != XKB_KEYCODE_INVALID) {
                 const xkb_keysym_t *syms = nullptr;
-                xkb_keymap_key_get_syms_by_level(keymap, key, 0, s ? 1 : 0,
-                                                 &syms);
+                xkb_keymap_key_get_syms_by_level(keymap, key, 0,
+                                                 shifted ? 1 : 0, &syms);
                 if (syms && syms[0]) {
                     utf8 = fcitx::Key::keySymToUTF8(
                         static_cast<fcitx::KeySym>(syms[0]));
                 }
             }
-            row.push_back(utf8);
+            row.emplace_back(std::move(utf8));
         }
         return row;
     };
 
-    nlohmann::json result = nlohmann::json::array();
-    result.push_back(getRow(row1Keys, shift));
-    result.push_back(getRow(row2Keys, shift));
-    result.push_back(getRow(row3Keys, shift));
-    result.push_back(getRow(row4Keys, shift));
+    auto rows = Json::array({getRow(row1Keys, shift), getRow(row2Keys, shift),
+                             getRow(row3Keys, shift), getRow(row4Keys, shift)});
 
     xkb_keymap_unref(keymap);
     xkb_context_unref(ctx);
 
-    return result.dump();
+    return rows.dump();
 }
